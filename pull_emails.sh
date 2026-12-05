@@ -1,7 +1,16 @@
 #!/bin/bash
+# Wrapper for processor.py: extracts BCC email lists from Valant facesheet CSVs.
+# processor.py decides which source CSVs were processed successfully and only
+# moves/deletes those; anything it couldn't use is left in place.
 set -euo pipefail
+umask 077   # outputs contain PHI: owner-only
+
+usage() {
+    echo "Usage: ${BASH_SOURCE[0]:-$0} [--delete-original] [--chunk-size N]" >&2
+}
 
 DELETE_ORIGINAL=false
+CHUNK_SIZE=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -9,21 +18,28 @@ while [[ $# -gt 0 ]]; do
             DELETE_ORIGINAL=true
             shift
             ;;
+        --chunk-size)
+            [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || { echo "--chunk-size needs a positive integer" >&2; exit 1; }
+            CHUNK_SIZE="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
         *)
             echo "Unknown option: $1" >&2
-            echo "Usage: ${BASH_SOURCE[0]:-$0} [--delete-original]" >&2
+            usage
             exit 1
             ;;
     esac
 done
 
-VENV_PYTHON="$HOME/emailpuller/venv/bin/python3"
-SCRIPT="$HOME/emailpuller/processor.py"
 INPUT_DIR="$HOME/emailpuller"
+VENV_PYTHON="$INPUT_DIR/venv/bin/python3"
+SCRIPT="$INPUT_DIR/processor.py"
 OUTPUT_DIR="$HOME/Desktop/emailpuller"
 PROCESSED_DIR="$INPUT_DIR/processed"
-
-mkdir -p "$OUTPUT_DIR"
 
 if [[ ! -x "$VENV_PYTHON" ]]; then
     echo "ERROR: Python virtual environment not found at $VENV_PYTHON" >&2
@@ -34,17 +50,29 @@ if [[ ! -f "$SCRIPT" ]]; then
     exit 1
 fi
 
-# Capture stdout only. Stderr goes to terminal naturally.
-PYTHON_EXIT=0
-RAW_OUTPUT=$("$VENV_PYTHON" "$SCRIPT") || PYTHON_EXIT=$?
-
-if [[ $PYTHON_EXIT -ne 0 ]]; then
-    echo "Python script failed with exit code $PYTHON_EXIT." >&2
+# One run at a time: two overlapping runs would race on archiving/moving.
+exec 9>"$INPUT_DIR/.pull_emails.lock"
+if ! flock -n 9; then
+    echo "ERROR: another pull_emails.sh run is already in progress." >&2
     exit 1
 fi
 
-# Check for the explicit success marker
-SUCCESS_LINE=$(echo "$RAW_OUTPUT" | grep '^SUCCESS|' || true)
+PY_ARGS=(--input "$INPUT_DIR" --output "$OUTPUT_DIR" --processed-dir "$PROCESSED_DIR")
+$DELETE_ORIGINAL && PY_ARGS+=(--delete-original)
+[[ -n "$CHUNK_SIZE" ]] && PY_ARGS+=(--chunk-size "$CHUNK_SIZE")
+
+# Capture stdout only; stderr (progress/warnings) goes straight to the terminal.
+# -I (isolated mode) keeps Python from importing stray modules out of
+# ~/emailpuller, which doubles as a download drop folder.
+PYTHON_EXIT=0
+RAW_OUTPUT=$("$VENV_PYTHON" -I "$SCRIPT" "${PY_ARGS[@]}") || PYTHON_EXIT=$?
+
+if [[ $PYTHON_EXIT -ne 0 ]]; then
+    echo "Python script failed with exit code $PYTHON_EXIT. No source CSVs were moved or deleted." >&2
+    exit 1
+fi
+
+SUCCESS_LINE=$(grep -m1 '^SUCCESS|' <<<"$RAW_OUTPUT" || true)
 if [[ -z "$SUCCESS_LINE" ]]; then
     echo "Extraction failed: no SUCCESS marker found in output." >&2
     echo "Raw output:" >&2
@@ -52,49 +80,24 @@ if [[ -z "$SUCCESS_LINE" ]]; then
     exit 1
 fi
 
-TOTAL_EMAILS=$(echo "$SUCCESS_LINE" | cut -d'|' -f2)
-if ! [[ "$TOTAL_EMAILS" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: Invalid email count returned: '$TOTAL_EMAILS'" >&2
-    exit 1
-fi
+IFS='|' read -r _ TOTAL_EMAILS PROCESSED LEFT <<<"$SUCCESS_LINE"
+for v in TOTAL_EMAILS PROCESSED LEFT; do
+    if ! [[ "${!v:-}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: malformed SUCCESS line: '$SUCCESS_LINE'" >&2
+        exit 1
+    fi
+done
 
 echo "------------------------------------------"
 echo "Extraction complete!"
 echo "Total Unique Emails Found: $TOTAL_EMAILS"
 echo "Files created in $OUTPUT_DIR"
-
-# Clean up original CSV files — match same case-insensitive pattern as Python
-(
-    shopt -s nullglob
-    CSV_FILES=( "$INPUT_DIR"/*.[cC][sS][vV] )
-    if [[ ${#CSV_FILES[@]} -eq 0 ]]; then
-        echo "No CSV files found to clean up."
-    else
-        if $DELETE_ORIGINAL; then
-            rm -f "${CSV_FILES[@]}"
-            echo "Original CSV files have been deleted from $INPUT_DIR."
-        else
-            mkdir -p "$PROCESSED_DIR"
-            TS=$(date -u +"%Y%m%d_%H%M%S_UTC")
-            for csvfile in "${CSV_FILES[@]}"; do
-                base=$(basename "$csvfile")
-                # Strip original extension (any case), add timestamp + .csv
-                ext="${base##*.}"
-                stem="${base%.*}"
-                newname="${stem}_${TS}.csv"
-                # Avoid collisions: if file exists, append a counter
-                dest="$PROCESSED_DIR/$newname"
-                counter=1
-                while [[ -e "$dest" ]]; do
-                    newname="${stem}_${TS}_${counter}.csv"
-                    dest="$PROCESSED_DIR/$newname"
-                    ((counter++))
-                done
-                mv "$csvfile" "$dest"
-            done
-            echo "Original CSV files have been moved to $PROCESSED_DIR (timestamped)."
-        fi
-    fi
-)
-
+if $DELETE_ORIGINAL; then
+    echo "Source CSVs deleted: $PROCESSED"
+else
+    echo "Source CSVs moved to $PROCESSED_DIR: $PROCESSED"
+fi
+if [[ "$LEFT" -gt 0 ]]; then
+    echo "WARNING: $LEFT CSV file(s) were NOT used and remain in $INPUT_DIR — see messages above." >&2
+fi
 echo "------------------------------------------"
