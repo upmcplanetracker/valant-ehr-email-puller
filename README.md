@@ -9,7 +9,8 @@ Prerequisites
 -------------
 
 *   **Ubuntu** (or any Linux/macOS system with Bash – small adjustments may be needed on macOS)
-*   **Python 3** (≥3.6)
+*   **Python 3** (≥3.10)
+*   **`flock`** (from `util-linux`, present on every Ubuntu install)
 *   Python **venv** module (usually installed with `python3-venv`)
 *   **`pandas`** Python package (installed inside a virtual environment)
 
@@ -60,9 +61,14 @@ Open a terminal and run the shell script:
 This will:
 
 *   Find all `.csv` / `.CSV` files in `~/emailpuller/`
-*   Extract and deduplicate all valid-looking email addresses
+*   Print which column(s) it used from each file
+*   Extract and deduplicate all valid-looking email addresses (a cell holding several addresses separated by `;` or `,` is split; malformed entries such as `name@gmail` are listed on screen so you can fix them in Valant)
 *   Create numbered BCC files (`bcc_emails1.txt`, `bcc_emails2.txt`, …) in `~/Desktop/emailpuller/`
-*   **Move** the original CSV(s) into `~/emailpuller/processed/` for your records
+*   **Move** the CSV(s) it actually used into `~/emailpuller/processed/` for your records
+
+Any CSV that couldn't be read, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
+
+You can change the chunk size with `--chunk-size N` (default 80).
 
 #### Optional: delete the original CSV(s)
 
@@ -70,7 +76,7 @@ If you prefer to delete the source files after extraction instead of moving them
 
     ./pull_emails.sh --delete-original
 
-⚠️ **Warning:** This permanently removes the CSV files from `~/emailpuller/`. Be sure you have backups if needed.
+⚠️ **Warning:** This permanently removes the CSV files that were used from `~/emailpuller/`. Files that were skipped are never deleted.
 
 ### Archive of previous output
 
@@ -79,10 +85,10 @@ Before writing new ones, it moves any existing `bcc_emails*.txt` files into a ti
 
     ~/Desktop/emailpuller/
     ├── bcc_emails1.txt          ← newest run
-    ├── archive_2026-06-18_1430_UTC/
+    ├── archive_2026-06-18_143012_UTC/
     │   ├── bcc_emails1.txt      ← previous run
     │   └── bcc_emails2.txt
-    └── archive_2026-06-19_0900_UTC/
+    └── archive_2026-06-19_090045_UTC/
         ├── bcc_emails1.txt
         └── ...
 
@@ -93,7 +99,7 @@ This way you always have a history of every extraction you've made, and you can 
 ### 3\. Use the email files
 
 *   Open the files in `~/Desktop/emailpuller/`
-*   Each file contains exactly 80 email addresses separated by semicolons (`;`), ready to be pasted into Gmail's BCC field.
+*   Each file contains up to 80 email addresses separated by semicolons (`;`), ready to be pasted into Gmail's BCC field.
 
 * * *
 
@@ -117,7 +123,9 @@ Troubleshooting
 | The script runs but no email files appear | The CSV may not contain an email column, or the column name may not contain "email" and the first few rows lack a "@" – check your Valant export. |
 | "All files failed to parse" | Check the terminal output for specific file errors. One malformed CSV won't stop others from processing, but if *all* files fail, nothing gets extracted. |
 | Files are not split exactly to 80 addresses | This is normal if the total number of unique emails is not a multiple of 80 – the last file will have fewer than 80. |
-| Encoding errors | The script uses UTF-8 with BOM handling and tries a fast parser first, falling back to a slower one on malformed files. If you still see issues, try re-exporting the Facesheet from Valant. |
+| "another pull_emails.sh run is already in progress" | Only one run at a time is allowed. Wait for the other one to finish; if none is running, the lock is released automatically. |
+| A CSV stays in `~/emailpuller/` after a run | It was skipped on purpose. The warnings printed during the run say why (unreadable, no email column, or no valid addresses). |
+| Encoding errors | The script tries UTF-8 (with BOM), then Windows-1252, then Latin-1, and tolerates rows with extra fields. If you still see issues, try re-exporting the Facesheet from Valant. |
 
 * * *
 
@@ -132,3 +140,7 @@ Privacy
 -------
 
 Remember to follow all applicable rules regarding HIPAA/PHI.
+
+*   The scripts set a `077` umask and keep `~/emailpuller/`, `~/emailpuller/processed/` and `~/Desktop/emailpuller/` (including old archives) readable by your user only.
+*   `~/emailpuller/processed/` keeps full facesheet exports indefinitely. Use `--delete-original` or prune it regularly if you don't need them.
+*   Always paste addresses into **BCC**, never To/CC.
