@@ -10,7 +10,6 @@ Prerequisites
 
 *   **Ubuntu** (or any Linux/macOS system with Bash – small adjustments may be needed on macOS)
 *   **Python 3** (≥3.10)
-*   **`flock`** (from `util-linux`, present on every Ubuntu install)
 *   Python **venv** module (usually installed with `python3-venv`)
 *   **`pandas`** Python package (installed inside a virtual environment)
 
@@ -61,12 +60,16 @@ Open a terminal and run the shell script:
 This will:
 
 *   Find all `.csv` / `.CSV` files in `~/emailpuller/`
-*   Print which column(s) it used from each file
+*   Wait ~2 seconds and skip any CSV that is still changing (a download that hasn't finished)
+*   Print which column(s) it used from each file (any header containing `Email`, `E-mail` or `E mail`)
 *   Extract and deduplicate all valid-looking email addresses (a cell holding several addresses separated by `;` or `,` is split; malformed entries such as `name@gmail` are listed on screen so you can fix them in Valant)
-*   Create numbered BCC files (`bcc_emails1.txt`, `bcc_emails2.txt`, …) in `~/Desktop/emailpuller/`
+*   Warn if valid addresses also appear in *other* columns or in misaligned rows (those are not used, but you'll see it)
+*   Create numbered BCC files (`bcc_emails1.txt`, `bcc_emails2.txt`, …) in `~/Desktop/emailpuller/`, flushed to disk before any source CSV is touched
 *   **Move** the CSV(s) it actually used into `~/emailpuller/processed/` for your records
 
-Any CSV that couldn't be read, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
+Any CSV that couldn't be read (including a truncated file cut off mid-field), was empty, was still being written or was replaced during the run, is a symlink, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
+
+Only one run can happen at a time; a second one exits immediately without touching anything.
 
 You can change the chunk size with `--chunk-size N` (default 80).
 
@@ -76,7 +79,7 @@ If you prefer to delete the source files after extraction instead of moving them
 
     ./pull_emails.sh --delete-original
 
-⚠️ **Warning:** This permanently removes the CSV files that were used from `~/emailpuller/`. Files that were skipped are never deleted.
+⚠️ **Warning:** This permanently removes the CSV files that were used from `~/emailpuller/`. Files that were skipped, or that changed after they were read, are never deleted.
 
 ### Archive of previous output
 
@@ -93,6 +96,10 @@ Before writing new ones, it moves any existing `bcc_emails*.txt` files into a ti
         └── ...
 
 This way you always have a history of every extraction you've made, and you can safely run the script as often as you like without losing anything.
+
+*   If a run produces exactly the same files as the ones already there (for example, a re-run after an interruption), nothing is archived or rewritten.
+*   If a run was killed while swapping in new files, the next run archives the partial set into a folder ending in `_INCOMPLETE` and warns you. **Don't mail from an `_INCOMPLETE` folder.**
+*   Leftover temporary files from a killed run (`.tmp_*`, `.partial_*`) are cleaned up automatically on the next run.
 
 🧹 **Tip:** Over time the archive folders will pile up. Delete old ones manually when you no longer need them.
 
@@ -121,11 +128,25 @@ Troubleshooting
 | "Python virtual environment not found" | Run the setup steps again, making sure the venv is at `~/emailpuller/venv` and `python3` is installed. |
 | "No CSV files found" | Confirm you saved the Facesheet CSV directly into `~/emailpuller/`, and that the filename ends with `.csv` or `.CSV`. |
 | The script runs but no email files appear | The CSV may not contain an email column, or the column name may not contain "email" and the first few rows lack a "@" – check your Valant export. |
-| "All files failed to parse" | Check the terminal output for specific file errors. One malformed CSV won't stop others from processing, but if *all* files fail, nothing gets extracted. |
+| "No valid email addresses found in any CSV" | Check the terminal output for specific file errors. One bad CSV won't stop others from processing, but if *all* files fail, nothing gets extracted. |
+| "still downloading? — left in place" | The file changed while the script was looking at it. Wait for the download to finish and run again. |
+| "could not read … unexpected end of data" | The CSV is cut off mid-field (incomplete download or copy). Re-download it from Valant. |
+| "column 'X' holds N address(es) not in the email column(s)" / "fields beyond the header" | Some addresses are in an unexpected column or a misaligned row; they were **not** included. Check that row in the CSV/Valant. |
+| An `archive_…_INCOMPLETE` folder appears | A previous run was interrupted while writing its files. The current files in `~/Desktop/emailpuller/` are complete; ignore or delete the `_INCOMPLETE` folder. |
 | Files are not split exactly to 80 addresses | This is normal if the total number of unique emails is not a multiple of 80 – the last file will have fewer than 80. |
-| "another pull_emails.sh run is already in progress" | Only one run at a time is allowed. Wait for the other one to finish; if none is running, the lock is released automatically. |
+| "another pull_emails run is already in progress" | Only one run at a time is allowed. Wait for the other one to finish; if none is running, the lock is released automatically. |
 | A CSV stays in `~/emailpuller/` after a run | It was skipped on purpose. The warnings printed during the run say why (unreadable, no email column, or no valid addresses). |
-| Encoding errors | The script tries UTF-8 (with BOM), then Windows-1252, then Latin-1, and tolerates rows with extra fields. If you still see issues, try re-exporting the Facesheet from Valant. |
+| Encoding errors | The script tries UTF-8 (with BOM), then Windows-1252, then Latin-1, and tolerates rows with missing or extra fields. If you still see issues, try re-exporting the Facesheet from Valant. |
+| Python script failed partway (Ctrl-C, killed) | Source CSVs are only moved/deleted after the BCC files are fully written. Any CSV listed as "Moved source"/"Deleted source" was handled; everything else is still in `~/emailpuller/`. Just run again. |
+
+* * *
+
+Running `processor.py` directly
+-------------------------------
+
+`pull_emails.sh` is a thin wrapper. `processor.py --help` lists the options (`--input`, `--output`, `--processed-dir`, `--delete-original`, `--chunk-size`, `--settle-seconds`). It takes the same single-run lock as the wrapper. Exit codes: `0` success, `1` failure or nothing to do, `75` another run is in progress.
+
+Tests (need `pytest` in the venv): `~/emailpuller/venv/bin/python3 -m pytest -q tests/`
 
 * * *
 
