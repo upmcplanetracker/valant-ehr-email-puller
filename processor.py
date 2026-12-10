@@ -4,24 +4,33 @@ Extract unique email addresses from Valant facesheet CSV exports, split them
 into BCC-ready text files of N addresses each, then archive (or delete) the
 source CSVs that were processed successfully.
 
-Source CSVs that could not be read, had no email column, or yielded no valid
-addresses are left in place so nothing is lost silently.
+Source CSVs that could not be read, were still being written, had no email
+column, or yielded no valid addresses are left in place so nothing is lost
+silently.
 
 Stdout carries exactly one machine-readable line on success:
 
     SUCCESS|<unique_emails>|<csvs_processed>|<csvs_left_in_place>
 
 Everything else (progress, warnings, errors) goes to stderr.
+
+Exit codes: 0 success, 1 failure / nothing to do, 75 another run holds the lock.
 """
 
 import argparse
+import csv
+import errno
+import fcntl
 import glob
+import io
 import os
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 import pandas as pd
@@ -36,14 +45,32 @@ EMAIL_RE = re.compile(
 # A single cell may hold several addresses ("a@x.com; b@y.com").
 CELL_SPLIT_RE = re.compile(r"[;,\s]+")
 TOKEN_STRIP = "<>\"'()[]"
+# "Email", "E-mail", "E mail", "Patient_Email", ...
+EMAIL_HEADER_RE = re.compile(r"e[\s_-]?mail", re.IGNORECASE)
 
 DEFAULT_CHUNK = 80
+# Wait this long between first seeing a CSV and reading it; a file whose size,
+# mtime or inode changes in between is still being downloaded and is skipped.
+DEFAULT_SETTLE_SECONDS = 2.0
 # utf-8-sig handles Valant's BOM; cp1252 covers Windows-saved files; latin-1
 # never fails to decode, so it is the last resort (emails are ASCII anyway).
 ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
 
 PRIVATE_DIR = 0o700
 PRIVATE_FILE = 0o600
+
+LOCK_NAME = ".pull_emails.lock"
+# Present in the output dir only while the BCC set is being swapped; finding
+# it at startup means the previous run was interrupted mid-swap.
+INCOMPLETE_MARKER = ".write_in_progress"
+TMP_PREFIX = ".tmp_"          # staged output dirs (output dir)
+PARTIAL_PREFIX = ".partial_"  # cross-filesystem copies in flight (processed dir)
+
+EX_LOCKED = 75  # EX_TEMPFAIL
+
+
+class SourceChanged(Exception):
+    """A source CSV changed (or was replaced) between snapshot and use."""
 
 
 def log(msg: str) -> None:
@@ -59,49 +86,105 @@ def positive_int(value: str) -> int:
     return n
 
 
-def read_csv(path: str) -> pd.DataFrame:
-    """
-    Read a CSV with every cell as a string ("" for blanks).
+def non_negative_float(value: str) -> float:
+    """argparse type: a finite float >= 0."""
+    x = float(value)
+    if not 0 <= x < float("inf"):
+        raise argparse.ArgumentTypeError("must be a finite number >= 0")
+    return x
 
-    Tries each encoding in ENCODINGS. A ParserError (rows with more fields than
-    the header) falls back to the python engine, which keeps those rows and
-    drops only the surplus trailing fields (pandas emits a ParserWarning that
-    says "Skipping line", but the row itself is retained).
 
-    index_col=False stops pandas from silently treating surplus leading fields
-    as an index, which would shift every column one place to the right.
+def fingerprint(st: os.stat_result) -> tuple:
+    """Identity + content-version of a file: (dev, inode, size, mtime_ns)."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def fsync_dir(path: str) -> None:
+    """Flush directory entries (renames/creates/unlinks) in path to disk."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def read_source(path: str, expected: tuple) -> bytes:
     """
-    opts = {"dtype": str, "keep_default_na": False, "index_col": False}
-    last_err: Exception | None = None
+    Read a source CSV's bytes, refusing symlinks, and raise SourceChanged if
+    the file is no longer the one snapshotted (still downloading, replaced,
+    or truncated) before or during the read.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read()
+        st = os.fstat(f.fileno())
+    if fingerprint(st) != expected or len(data) != st.st_size:
+        raise SourceChanged("file changed while being read")
+    if fingerprint(os.lstat(path)) != expected:
+        raise SourceChanged("file was replaced while being read")
+    return data
+
+
+def decode(data: bytes) -> str:
+    """Decode with the first encoding in ENCODINGS that succeeds."""
     for enc in ENCODINGS:
         try:
-            try:
-                return pd.read_csv(path, engine="c", encoding=enc, **opts)
-            except pd.errors.ParserError:
-                return pd.read_csv(
-                    path,
-                    engine="python",
-                    encoding=enc,
-                    on_bad_lines=lambda fields: fields,
-                    **opts,
-                )
-        except UnicodeDecodeError as e:
-            last_err = e
-    assert last_err is not None
-    raise last_err
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    raise AssertionError("latin-1 cannot fail")  # pragma: no cover
+
+
+def unique_headers(header: list[str]) -> list[str]:
+    """pandas-style column names: blanks -> 'Unnamed: i', dupes -> 'X.1'."""
+    names: list[str] = []
+    seen: set[str] = set()
+    for i, h in enumerate(header):
+        base = h if h.strip() else f"Unnamed: {i}"
+        name, n = base, 1
+        while name in seen:
+            name, n = f"{base}.{n}", n + 1
+        seen.add(name)
+        names.append(name)
+    return names
+
+
+def parse_csv(text: str) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Parse CSV text into (DataFrame of str cells, surplus_fields).
+
+    - Every cell is a str ("" for blanks or for fields missing from short rows);
+      there are never NaN/float cells.
+    - Rows with more fields than the header keep their row; the surplus
+      trailing fields are returned separately so callers can check them.
+    - strict=True makes a quoted field cut off by EOF (a truncated download)
+      raise csv.Error instead of being silently dropped or accepted.
+    - Fully blank lines are skipped.
+    """
+    if not text.strip():
+        raise ValueError("file is empty (download still in progress?)")
+    rows = [r for r in csv.reader(io.StringIO(text, newline=""), strict=True) if r]
+    names = unique_headers(rows[0])
+    width = len(names)
+    body, surplus = [], []
+    for r in rows[1:]:
+        if len(r) > width:
+            surplus.extend(r[width:])
+        body.append((r + [""] * (width - len(r)))[:width])
+    return pd.DataFrame(body, columns=names, dtype=object), surplus
 
 
 def find_email_columns(df: pd.DataFrame) -> list:
     """
-    Columns whose header contains "email"; failing that, any column with an
-    "@" in its first 10 non-blank values.
+    Columns whose header looks like "email"/"e-mail"; failing that, any column
+    with an "@" in its first 10 non-blank values.
     """
-    cols = [c for c in df.columns if "email" in str(c).lower()]
+    cols = [c for c in df.columns if EMAIL_HEADER_RE.search(str(c))]
     if cols:
         return cols
     for c in df.columns:
-        sample = df[c][df[c].str.strip() != ""].head(10)
-        if sample.str.contains("@", regex=False).any():
+        sample = [v for v in df[c] if v.strip()][:10]
+        if any("@" in v for v in sample):
             cols.append(c)
     return cols
 
@@ -114,7 +197,7 @@ def parse_cell(cell: str) -> tuple[list[str], list[str]]:
     fixing in the EHR); plain words are ignored.
     """
     valid, rejected = [], []
-    for tok in CELL_SPLIT_RE.split(cell.strip().lower()):
+    for tok in CELL_SPLIT_RE.split(str(cell).strip().lower()):
         tok = tok.strip(TOKEN_STRIP)
         if tok.startswith("mailto:"):
             tok = tok[len("mailto:"):]
@@ -127,18 +210,33 @@ def parse_cell(cell: str) -> tuple[list[str], list[str]]:
     return valid, rejected
 
 
+def valid_in(cells) -> set[str]:
+    """All valid addresses in an iterable of cells."""
+    out: set[str] = set()
+    for cell in cells:
+        out.update(parse_cell(cell)[0])
+    return out
+
+
+def _chmod_quiet(path: str, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError as e:
+        log(f"WARNING: could not restrict permissions on {path}: {e}")
+
+
 def restrict_tree(path: str) -> None:
     """chmod a directory tree to owner-only (dirs 0700, files 0600)."""
-    os.chmod(path, PRIVATE_DIR)
+    _chmod_quiet(path, PRIVATE_DIR)
     for root, dirs, files in os.walk(path):
         for d in dirs:
             p = os.path.join(root, d)
             if not os.path.islink(p):
-                os.chmod(p, PRIVATE_DIR)
+                _chmod_quiet(p, PRIVATE_DIR)
         for f in files:
             p = os.path.join(root, f)
             if not os.path.islink(p):
-                os.chmod(p, PRIVATE_FILE)
+                _chmod_quiet(p, PRIVATE_FILE)
 
 
 def make_private_dir(path: str) -> None:
@@ -147,17 +245,58 @@ def make_private_dir(path: str) -> None:
     restrict_tree(path)
 
 
+def remove_stale(directory: str, prefix: str) -> None:
+    """
+    Remove leftovers named <prefix>* from a run that was killed before its
+    cleanup ran. Only called while holding the run lock, so nothing live
+    can match.
+    """
+    for p in glob.glob(os.path.join(glob.escape(directory), prefix + "*")):
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            else:
+                os.remove(p)
+            log(f"Removed leftover from an interrupted run: {os.path.basename(p)}")
+        except OSError as e:
+            log(f"WARNING: could not remove leftover {p}: {e}")
+
+
 def utc_stamp(fmt: str) -> str:
     return datetime.now(timezone.utc).strftime(fmt)
 
 
-def archive_old_files(output_dir: str) -> None:
-    """Move existing bcc_emails*.txt into a new, uniquely named archive dir."""
-    old = glob.glob(os.path.join(output_dir, "bcc_emails*.txt"))
+def current_bcc_files(output_dir: str) -> list[str]:
+    """Existing bcc_emails*.txt paths (regular files or links) in output_dir."""
+    return glob.glob(os.path.join(glob.escape(output_dir), "bcc_emails*.txt"))
+
+
+def read_current_set(output_dir: str) -> dict[str, bytes] | None:
+    """{name: bytes} of the current BCC set, or None if any can't be read."""
+    out = {}
+    for p in current_bcc_files(output_dir):
+        try:
+            with open(p, "rb") as f:
+                out[os.path.basename(p)] = f.read()
+        except OSError:
+            return None
+    return out
+
+
+def archive_old_files(output_dir: str, incomplete: bool) -> None:
+    """
+    Move existing bcc_emails*.txt into a new, uniquely named archive dir.
+    incomplete=True means they are a partial set from an interrupted run;
+    the archive dir name gets an _INCOMPLETE suffix so nobody mails from it.
+    """
+    old = current_bcc_files(output_dir)
     if not old:
         return
 
-    base = os.path.join(output_dir, f"archive_{utc_stamp('%Y-%m-%d_%H%M%S_UTC')}")
+    suffix = "_INCOMPLETE" if incomplete else ""
+    base = os.path.join(
+        output_dir, f"archive_{utc_stamp('%Y-%m-%d_%H%M%S_UTC')}{suffix}"
+    )
     archive, n = base, 1
     while True:
         try:
@@ -169,29 +308,63 @@ def archive_old_files(output_dir: str) -> None:
     for f in old:
         os.replace(f, os.path.join(archive, os.path.basename(f)))
         log(f"Archived: {os.path.basename(f)} -> {os.path.basename(archive)}/")
+    fsync_dir(archive)
+    if incomplete:
+        log(
+            f"WARNING: the previous run was interrupted while writing its BCC "
+            f"files; that partial set is in {os.path.basename(archive)}/ "
+            f"— do not mail from it."
+        )
 
 
 def write_chunks(emails: list[str], output_dir: str, chunk_size: int) -> int:
     """
     Write emails into bcc_emails<N>.txt files of chunk_size addresses.
 
-    Files are staged in a private temp dir on the same filesystem, the old
-    set is archived, then the new set is moved in. Returns the file count.
+    Files are staged and fsynced in a private temp dir on the same filesystem.
+    If the result is byte-identical to the current set, nothing is touched
+    (a retry after a crash doesn't create a duplicate archive). Otherwise a
+    marker is written, the old set archived, the new set moved in, and the
+    marker removed; a marker found at startup means the set on disk is
+    partial. Returns the file count.
     """
-    tmp = tempfile.mkdtemp(dir=output_dir, prefix=".tmp_")
+    remove_stale(output_dir, TMP_PREFIX)
+    marker = os.path.join(output_dir, INCOMPLETE_MARKER)
+    interrupted = os.path.lexists(marker)
+
+    tmp = tempfile.mkdtemp(dir=output_dir, prefix=TMP_PREFIX)
     try:
-        names = []
+        staged: dict[str, bytes] = {}
         for n, i in enumerate(range(0, len(emails), chunk_size), start=1):
             name = f"bcc_emails{n}.txt"
-            with open(os.path.join(tmp, name), "w", encoding="utf-8") as f:
-                f.write("; ".join(emails[i : i + chunk_size]))
-            names.append(name)
+            body = "; ".join(emails[i : i + chunk_size]).encode("utf-8")
+            with open(os.path.join(tmp, name), "wb") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+            staged[name] = body
 
-        archive_old_files(output_dir)
+        if read_current_set(output_dir) == staged:
+            if interrupted:
+                os.remove(marker)
+                fsync_dir(output_dir)
+            log("BCC files unchanged since the last run; left as they are.")
+            return len(staged)
 
-        for name in names:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
+        os.fsync(fd)
+        os.close(fd)
+        fsync_dir(output_dir)
+
+        archive_old_files(output_dir, incomplete=interrupted)
+
+        for name in staged:
             os.replace(os.path.join(tmp, name), os.path.join(output_dir, name))
-        return len(names)
+        fsync_dir(output_dir)
+
+        os.remove(marker)
+        fsync_dir(output_dir)
+        return len(staged)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -206,31 +379,99 @@ def unique_dest(directory: str, stem: str, stamp: str) -> str:
     return dest
 
 
-def dispose_sources(paths: list[str], processed_dir: str, delete: bool) -> int:
+def move_private(src: str, dest: str) -> None:
+    """
+    Move a regular file to dest (which must not exist) as mode 0600.
+
+    Same filesystem: atomic rename. Across filesystems: copy to a
+    .partial_ name, fsync, rename into place, fsync the directory, and only
+    then unlink the source, so a crash never leaves zero complete copies.
+    """
+    os.chmod(src, PRIVATE_FILE)  # caller verified src is not a symlink
+    dest_dir = os.path.dirname(dest)
+    try:
+        os.rename(src, dest)
+        fsync_dir(dest_dir)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+
+    st = os.stat(src)
+    part = os.path.join(dest_dir, PARTIAL_PREFIX + os.path.basename(dest))
+    try:
+        with open(src, "rb") as fi, open(part, "xb") as fo:
+            shutil.copyfileobj(fi, fo)
+            fo.flush()
+            os.fsync(fo.fileno())
+        os.chmod(part, PRIVATE_FILE)
+        os.utime(part, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.rename(part, dest)
+        fsync_dir(dest_dir)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+    os.remove(src)
+
+
+def dispose_sources(
+    sources: list[tuple[str, tuple]], processed_dir: str, delete: bool
+) -> int:
     """
     Delete, or move into processed_dir with a UTC timestamp suffix, each of
-    the given source CSVs. Returns how many could NOT be disposed of.
+    the given (path, fingerprint) source CSVs. A file that no longer matches
+    its fingerprint (re-downloaded or edited since it was read) is left in
+    place. Never raises for per-file problems. Returns how many could NOT be
+    disposed of.
     """
-    failures = 0
     if not delete:
-        make_private_dir(processed_dir)
+        try:
+            make_private_dir(processed_dir)
+            remove_stale(processed_dir, PARTIAL_PREFIX)
+        except OSError as e:
+            log(f"WARNING: cannot use processed dir {processed_dir}: {e}")
+            log("WARNING: all source CSVs left in place.")
+            return len(sources)
     stamp = utc_stamp("%Y%m%d_%H%M%S_UTC")
 
-    for p in paths:
+    failures = 0
+    for p, fp in sources:
         name = os.path.basename(p)
         try:
+            if fingerprint(os.lstat(p)) != fp:
+                raise SourceChanged("changed since it was read")
             if delete:
                 os.remove(p)
                 log(f"Deleted source: {name}")
             else:
                 dest = unique_dest(processed_dir, os.path.splitext(name)[0], stamp)
-                shutil.move(p, dest)
-                os.chmod(dest, PRIVATE_FILE)  # mv keeps the download's 0644
+                move_private(p, dest)
                 log(f"Moved source: {name} -> {os.path.basename(dest)}")
-        except OSError as e:
+        except (OSError, SourceChanged) as e:
             failures += 1
-            log(f"WARNING: could not {'delete' if delete else 'move'} {name}: {e}")
+            log(f"WARNING: could not {'delete' if delete else 'move'} {name}: {e} — left in place.")
     return failures
+
+
+def snapshot_sources(input_dir: str) -> tuple[list[tuple[str, tuple]], list[str]]:
+    """
+    List candidate CSVs as (path, fingerprint), plus symlinked CSVs, which
+    are refused (moving/chmod-ing them would act on the link target).
+    """
+    found, links = [], []
+    for p in sorted(glob.glob(os.path.join(glob.escape(input_dir), "*.[cC][sS][vV]"))):
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            links.append(p)
+        elif stat.S_ISREG(st.st_mode):
+            found.append((p, fingerprint(st)))
+    return found, links
 
 
 def extract(
@@ -239,25 +480,32 @@ def extract(
     chunk_size: int,
     processed_dir: str,
     delete_original: bool,
+    settle_seconds: float = DEFAULT_SETTLE_SECONDS,
 ) -> int:
     """Run the whole pipeline. Returns the number of unique emails written."""
-    csvs = sorted(
-        p
-        for p in glob.glob(os.path.join(input_dir, "*.[cC][sS][vV]"))
-        if os.path.isfile(p)
-    )
+    csvs, links = snapshot_sources(input_dir)
+    left: list[str] = []      # left in place for the user to look at
+    for p in links:
+        log(f"WARNING: {os.path.basename(p)} is a symlink — not read, left in place.")
+        left.append(p)
     if not csvs:
         log(f"No CSV files found in {input_dir}.")
         sys.exit(1)
 
-    emails: set[str] = set()
-    used: list[str] = []      # contributed at least one address
-    left: list[str] = []      # left in place for the user to look at
+    if settle_seconds:
+        time.sleep(settle_seconds)
 
-    for path in csvs:
+    emails: set[str] = set()
+    used: list[tuple[str, tuple]] = []  # contributed at least one address
+
+    for path, fp in csvs:
         name = os.path.basename(path)
         try:
-            df = read_csv(path)
+            df, surplus = parse_csv(decode(read_source(path, fp)))
+        except SourceChanged as e:
+            log(f"WARNING: {name}: {e} (still downloading?) — left in place; re-run when it's finished.")
+            left.append(path)
+            continue
         except Exception as e:  # noqa: BLE001 - report and keep going
             log(f"ERROR: could not read {name}: {e} — left in place.")
             left.append(path)
@@ -283,13 +531,25 @@ def extract(
             for r in sorted(set(rejected)):
                 log(f"    {r}")
 
+        # Addresses outside the chosen columns are not used, but say so:
+        # they usually mean a misaligned row or an unexpected header.
+        for c in df.columns:
+            if c in cols:
+                continue
+            extra = valid_in(df[c]) - found
+            if extra:
+                log(f"WARNING: {name}: column '{c}' holds {len(extra)} address(es) not in the email column(s); not used.")
+        extra = valid_in(surplus) - found
+        if extra:
+            log(f"WARNING: {name}: {len(extra)} address(es) in fields beyond the header (misaligned rows?); not used.")
+
         if not found:
             log(f"WARNING: no valid addresses in {name} — left in place.")
             left.append(path)
             continue
 
         emails |= found
-        used.append(path)
+        used.append((path, fp))
 
     if not emails:
         log("No valid email addresses found in any CSV. Nothing written.")
@@ -306,9 +566,35 @@ def extract(
     return len(sorted_emails)
 
 
+def acquire_lock(input_dir: str) -> int:
+    """
+    Take an exclusive, non-blocking flock on <input>/.pull_emails.lock, so
+    two runs (wrapper or direct) never race on archiving/moving. The lock
+    is released by the kernel when the process exits, however it exits.
+    """
+    fd = os.open(
+        os.path.join(input_dir, LOCK_NAME),
+        os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        PRIVATE_FILE,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("ERROR: another pull_emails run is already in progress.")
+        sys.exit(EX_LOCKED)
+    return fd
+
+
+def _exit_on_signal(signum, _frame) -> None:
+    """Turn SIGTERM/SIGHUP into SystemExit so finally-blocks clean up."""
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
     # Output and archived CSVs contain PHI: never create group/world-readable files.
     os.umask(0o077)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _exit_on_signal)
 
     p = argparse.ArgumentParser(description="Chunk emails from Valant facesheet CSVs.")
     p.add_argument("--input", default="~/emailpuller", help="dir holding the CSVs")
@@ -324,6 +610,12 @@ def main() -> None:
         help="delete processed CSVs instead of moving them",
     )
     p.add_argument("--chunk-size", type=positive_int, default=DEFAULT_CHUNK)
+    p.add_argument(
+        "--settle-seconds",
+        type=non_negative_float,
+        default=DEFAULT_SETTLE_SECONDS,
+        help="skip CSVs that change within this many seconds (unfinished downloads)",
+    )
     args = p.parse_args()
 
     input_dir = os.path.expanduser(args.input)
@@ -339,7 +631,15 @@ def main() -> None:
     if stat.S_IMODE(os.stat(input_dir).st_mode) & 0o077:
         os.chmod(input_dir, PRIVATE_DIR)
 
-    extract(input_dir, output_dir, args.chunk_size, processed_dir, args.delete_original)
+    acquire_lock(input_dir)
+    extract(
+        input_dir,
+        output_dir,
+        args.chunk_size,
+        processed_dir,
+        args.delete_original,
+        args.settle_seconds,
+    )
 
 
 if __name__ == "__main__":

@@ -50,13 +50,6 @@ if [[ ! -f "$SCRIPT" ]]; then
     exit 1
 fi
 
-# One run at a time: two overlapping runs would race on archiving/moving.
-exec 9>"$INPUT_DIR/.pull_emails.lock"
-if ! flock -n 9; then
-    echo "ERROR: another pull_emails.sh run is already in progress." >&2
-    exit 1
-fi
-
 PY_ARGS=(--input "$INPUT_DIR" --output "$OUTPUT_DIR" --processed-dir "$PROCESSED_DIR")
 $DELETE_ORIGINAL && PY_ARGS+=(--delete-original)
 [[ -n "$CHUNK_SIZE" ]] && PY_ARGS+=(--chunk-size "$CHUNK_SIZE")
@@ -64,11 +57,21 @@ $DELETE_ORIGINAL && PY_ARGS+=(--delete-original)
 # Capture stdout only; stderr (progress/warnings) goes straight to the terminal.
 # -I (isolated mode) keeps Python from importing stray modules out of
 # ~/emailpuller, which doubles as a download drop folder.
+# processor.py takes the single-run lock itself (so direct runs are covered
+# too) and exits 75 if another run holds it.
 PYTHON_EXIT=0
 RAW_OUTPUT=$("$VENV_PYTHON" -I "$SCRIPT" "${PY_ARGS[@]}") || PYTHON_EXIT=$?
 
+if [[ $PYTHON_EXIT -eq 75 ]]; then
+    echo "Another pull_emails run is already in progress; nothing was done." >&2
+    exit 1
+fi
 if [[ $PYTHON_EXIT -ne 0 ]]; then
-    echo "Python script failed with exit code $PYTHON_EXIT. No source CSVs were moved or deleted." >&2
+    # Sources are only moved/deleted after the BCC files are fully written, but
+    # an interrupted run (Ctrl-C, kill) may have moved some: each one that was
+    # is listed above as "Moved source:" / "Deleted source:".
+    echo "Python script failed with exit code $PYTHON_EXIT. Check the messages above;" >&2
+    echo "any source CSV not listed as moved/deleted is still in $INPUT_DIR." >&2
     exit 1
 fi
 
