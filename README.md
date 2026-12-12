@@ -165,3 +165,7 @@ Remember to follow all applicable rules regarding HIPAA/PHI.
 *   The scripts set a `077` umask and keep `~/emailpuller/`, `~/emailpuller/processed/` and `~/Desktop/emailpuller/` (including old archives) readable by your user only.
 *   `~/emailpuller/processed/` keeps full facesheet exports indefinitely. Use `--delete-original` or prune it regularly if you don't need them.
 *   Always paste addresses into **BCC**, never To/CC.
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
