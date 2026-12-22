@@ -67,7 +67,7 @@ This will:
 *   Create numbered BCC files (`bcc_emails1.txt`, `bcc_emails2.txt`, …) in `~/Desktop/emailpuller/`, flushed to disk before any source CSV is touched
 *   **Move** the CSV(s) it actually used into `~/emailpuller/processed/` for your records
 
-Any CSV that couldn't be read (including a truncated file cut off mid-field), was empty, was still being written or was replaced during the run, is a symlink, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
+Any CSV that couldn't be read (including a file cut off mid-field or mid-row, or ending in an address with no newline after it), was empty, was still being written or was replaced during the run, is a symlink, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
 
 Only one run can happen at a time; a second one exits immediately without touching anything.
 
@@ -98,7 +98,9 @@ Before writing new ones, it moves any existing `bcc_emails*.txt` files into a ti
 This way you always have a history of every extraction you've made, and you can safely run the script as often as you like without losing anything.
 
 *   If a run produces exactly the same files as the ones already there (for example, a re-run after an interruption), nothing is archived or rewritten.
-*   If a run was killed while swapping in new files, the next run archives the partial set into a folder ending in `_INCOMPLETE` and warns you. **Don't mail from an `_INCOMPLETE` folder.**
+*   If a run was killed while swapping in new files, `DO_NOT_SEND_incomplete.txt` stays next to them. The next run archives the partial set into a folder ending in `_INCOMPLETE`. **Don't mail from either.**
+*   If a run was killed after its BCC files were complete but before every CSV was moved/deleted, the next run finishes that first. Those CSVs are not treated as new input.
+*   Each run reports how many addresses were added and dropped since the previous set, and warns if the set shrank by more than 10%.
 *   Leftover temporary files from a killed run (`.tmp_*`, `.partial_*`) are cleaned up automatically on the next run.
 
 🧹 **Tip:** Over time the archive folders will pile up. Delete old ones manually when you no longer need them.
@@ -137,14 +139,17 @@ Troubleshooting
 | "another pull_emails run is already in progress" | Only one run at a time is allowed. Wait for the other one to finish; if none is running, the lock is released automatically. |
 | A CSV stays in `~/emailpuller/` after a run | It was skipped on purpose. The warnings printed during the run say why (unreadable, no email column, or no valid addresses). |
 | Encoding errors | The script tries UTF-8 (with BOM), then Windows-1252, then Latin-1, and tolerates rows with missing or extra fields. If you still see issues, try re-exporting the Facesheet from Valant. |
-| Python script failed partway (Ctrl-C, killed) | Source CSVs are only moved/deleted after the BCC files are fully written. Any CSV listed as "Moved source"/"Deleted source" was handled; everything else is still in `~/emailpuller/`. Just run again. |
+| Python script failed partway (Ctrl-C, killed) | Source CSVs are only moved/deleted after the BCC files are fully written. Just run again: it picks up where the last run stopped. |
+| "ends in an address with no newline after it" | The last address may be cut short. Re-download the CSV, or add a final newline if it is complete. |
+| "CSV(s) already in that set still can't be moved or deleted" | The BCC files are fine, but the CSVs can't be moved. Fix the cause shown above the message, or move them out of `~/emailpuller/` yourself. |
+| "cannot import pandas" | Usually a system Python upgrade. Delete `~/emailpuller/venv` and repeat Setup step 2. |
 
 * * *
 
 Running `processor.py` directly
 -------------------------------
 
-`pull_emails.sh` is a thin wrapper. `processor.py --help` lists the options (`--input`, `--output`, `--processed-dir`, `--delete-original`, `--chunk-size`, `--settle-seconds`). It takes the same single-run lock as the wrapper. Exit codes: `0` success, `1` failure or nothing to do, `75` another run is in progress.
+`pull_emails.sh` is a thin wrapper. `processor.py --help` lists the options (`--input`, `--output`, `--processed-dir`, `--delete-original`, `--chunk-size`, `--settle-seconds`). It takes the same single-run lock as the wrapper, on the input, output and processed folders. `--processed-dir` can't be the input folder. Exit codes: `0` success, `1` failure or nothing to do, `75` another run is in progress.
 
 Tests (need `pytest` in the venv): `~/emailpuller/venv/bin/python3 -m pytest -q tests/`
 
@@ -162,7 +167,7 @@ Privacy
 
 Remember to follow all applicable rules regarding HIPAA/PHI.
 
-*   The scripts set a `077` umask and keep `~/emailpuller/`, `~/emailpuller/processed/` and `~/Desktop/emailpuller/` (including old archives) readable by your user only.
+*   The scripts set a `077` umask and keep `~/emailpuller/`, `~/emailpuller/processed/` and `~/Desktop/emailpuller/` (including old archives) readable by your user only. Files the tool didn't create are left alone.
 *   `~/emailpuller/processed/` keeps full facesheet exports indefinitely. Use `--delete-original` or prune it regularly if you don't need them.
 *   Always paste addresses into **BCC**, never To/CC.
 
