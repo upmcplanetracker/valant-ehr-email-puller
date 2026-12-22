@@ -229,3 +229,303 @@ def test_lock_contention_exits_75(dirs):
         os.close(fd)
     assert r.returncode == P.EX_LOCKED
     assert (dirs["input"] / "a.csv").exists()
+
+
+# --- interrupted runs ----------------------------------------------------------
+
+MUTATORS = ("replace", "rename", "remove", "mkdir", "fsync")
+
+
+def run_killed_at(dirs, n, delete, cross_device):
+    """
+    Run extract() in a forked child that dies, with no cleanup, just before its
+    n-th filesystem mutation. Returns True if it got that far.
+    """
+    pid = os.fork()
+    if pid:
+        return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+    count = [0]
+
+    def wrap(real, name):
+        def f(a, *rest, **kw):
+            count[0] += 1
+            if count[0] == n:
+                os._exit(9)
+            if cross_device and name == "rename" and str(a).startswith(str(dirs["input"])):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return real(a, *rest, **kw)
+        return f
+
+    for m in MUTATORS:
+        setattr(os, m, wrap(getattr(os, m), m))
+    try:
+        run(dirs, delete)
+    except BaseException:
+        os._exit(1)
+    os._exit(0)
+
+
+@pytest.mark.parametrize("delete,cross", [(False, False), (False, True), (True, False)])
+def test_kill_at_every_step_then_rerun(tmp_path, delete, cross):
+    """Wherever a run dies, one re-run converges with nothing lost or doubled."""
+    old = {f"bcc_emails{i}.txt": f"old{i}@x.com" for i in (1, 2, 3)}
+    n = 0
+    while True:
+        n += 1
+        dirs = {k: tmp_path / str(n) / k for k in ("input", "output", "processed")}
+        dirs["input"].mkdir(parents=True)
+        dirs["output"].mkdir()
+        for name, body in old.items():
+            (dirs["output"] / name).write_text(body)
+        for x in "abc":
+            (dirs["input"] / f"{x}.csv").write_text(f"Email\n{x}@x.com\n")
+
+        killed = run_killed_at(dirs, n, delete, cross)
+        try:
+            run(dirs, delete)
+        except SystemExit:
+            pass  # the first run had already finished everything
+
+        assert bcc(dirs) == {"bcc_emails1.txt": "a@x.com; b@x.com; c@x.com"}, n
+        assert not list(dirs["input"].glob("*.csv")), n
+        assert not (dirs["input"] / P.JOURNAL_NAME).exists(), n
+        assert not (dirs["output"] / P.INCOMPLETE_MARKER).exists(), n
+        moved = sorted(p.read_text() for p in dirs["processed"].glob("*.csv"))
+        assert moved == ([] if delete else [f"Email\n{x}@x.com\n" for x in "abc"]), n
+        archived = [p.read_text() for p in dirs["output"].glob("archive_*/*.txt")]
+        assert set(old.values()) <= set(archived), n
+        for a in dirs["output"].glob("archive_*"):
+            if "_INCOMPLETE" not in a.name:
+                assert {p.name: p.read_text() for p in a.iterdir()} == old, n
+        if not killed:
+            break
+    assert n > 20
+
+
+def interrupt_after_first_move(dirs, monkeypatch):
+    """Process a.csv + b.csv but stop once a.csv has been moved."""
+    for x in "ab":
+        (dirs["input"] / f"{x}.csv").write_text(f"Email\n{x}@x.com\n")
+    real, calls = P.move_private, []
+
+    def move(src, dest):
+        if calls:
+            raise SystemExit(143)
+        calls.append(src)
+        real(src, dest)
+
+    with monkeypatch.context() as m:
+        m.setattr(P, "move_private", move)
+        with pytest.raises(SystemExit):
+            run(dirs)
+
+
+def test_resume_then_new_export_archives_the_full_set(dirs, monkeypatch):
+    interrupt_after_first_move(dirs, monkeypatch)
+    (dirs["input"] / "new.csv").write_text("Email\nn@x.com\n")
+    run(dirs)
+    assert bcc(dirs) == {"bcc_emails1.txt": "n@x.com"}
+    (full,) = dirs["output"].glob("archive_*/bcc_emails1.txt")
+    assert full.read_text() == "a@x.com; b@x.com"
+
+
+def test_resume_does_not_dispose_when_bcc_set_is_gone(dirs, monkeypatch, capsys):
+    interrupt_after_first_move(dirs, monkeypatch)
+    (dirs["output"] / "bcc_emails1.txt").unlink()
+    run(dirs)
+    assert bcc(dirs) == {"bcc_emails1.txt": "b@x.com"}
+    err = capsys.readouterr().err
+    assert "will NOT be in the new set" in err and "a.csv (now " in err
+
+
+def test_resume_treats_re_downloaded_file_as_new_input(dirs, monkeypatch):
+    interrupt_after_first_move(dirs, monkeypatch)
+    (dirs["input"] / "b.csv").write_text("Email\nb2@x.com\n")
+    run(dirs)
+    assert bcc(dirs) == {"bcc_emails1.txt": "b2@x.com"}
+
+
+def test_undisposable_source_is_not_reprocessed_alone(dirs, capsys):
+    dirs["processed"].write_text("not a dir")
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    run(dirs)
+    (dirs["input"] / "b.csv").write_text("Email\nb@x.com\n")
+    with pytest.raises(SystemExit):
+        run(dirs)
+    assert bcc(dirs) == {"bcc_emails1.txt": "a@x.com"}
+    dirs["processed"].unlink()
+    run(dirs)
+    assert bcc(dirs) == {"bcc_emails1.txt": "b@x.com"}
+
+
+@pytest.mark.parametrize("junk", ["", "{", "[]", '{"version": 1}', '{"version": 2}'])
+def test_corrupt_journal_is_ignored(dirs, junk):
+    (dirs["input"] / P.JOURNAL_NAME).write_text(junk)
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    assert run(dirs) == 1
+    assert not (dirs["input"] / P.JOURNAL_NAME).exists()
+
+
+# --- more input shapes ---------------------------------------------------------
+
+@pytest.mark.parametrize("text", [
+    "Name,Email\na,a@x.com\nb,bob@y.co",       # address may be clipped
+    "Name,Email,Phone\na,a@x.com,1\nb,bob@y",  # row is short
+])
+def test_file_cut_off_at_eof_is_refused(dirs, text):
+    src = dirs["input"] / "t.csv"
+    src.write_text(text)
+    with pytest.raises(SystemExit):
+        run(dirs, delete=True)
+    assert src.exists() and not bcc(dirs)
+
+
+@pytest.mark.parametrize("text", [
+    "Email,Phone\na@x.com,1",
+    'Phone,Email\n1,"a@x.com"',
+])
+def test_complete_last_row_without_newline_is_used_with_warning(dirs, text, capsys):
+    (dirs["input"] / "t.csv").write_text(text)
+    run(dirs)
+    assert bcc(dirs) == {"bcc_emails1.txt": "a@x.com"}
+    assert "t.csv: no newline after the last row" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("enc", ["utf-8-sig", "utf-16", "cp1252"])
+def test_encodings(dirs, enc):
+    (dirs["input"] / "a.csv").write_bytes("Name,Email\nJosé,a@x.com\n".encode(enc))
+    assert run(dirs) == 1
+
+
+@pytest.mark.parametrize("cell,valid,rejected", [
+    ("O'Brien@x.com", ["o'brien@x.com"], []),
+    ("'a@x.com'", ["a@x.com"], []),
+    ("Ann Lee <a.l@x.com>", ["a.l@x.com"], []),
+    ("john..doe@x.com", [], ["john..doe@x.com"]),
+    ("john.@x.com", [], ["john.@x.com"]),
+    (".john@x.com", [], [".john@x.com"]),
+])
+def test_parse_cell(cell, valid, rejected):
+    assert P.parse_cell(cell) == (valid, rejected)
+
+
+def test_stray_space_and_blank_rows_are_reported(dirs, capsys):
+    (dirs["input"] / "a.csv").write_text(
+        "Name,Email\na,john smith@x.com\nb,\nc,Ann Lee <c@x.com>\nd,home: d@x.com\n"
+    )
+    run(dirs)
+    err = capsys.readouterr().err
+    assert "1 cell(s) have a word before the address" in err
+    assert "1 row(s) have no usable address" in err
+
+
+def test_shrunken_set_warns(dirs, capsys):
+    for count, warns in ((20, False), (19, False), (5, True)):
+        (dirs["input"] / "a.csv").write_text(
+            "Email\n" + "".join(f"u{i}@x.com\n" for i in range(count))
+        )
+        run(dirs)
+        assert ("the export may be incomplete" in capsys.readouterr().err) is warns
+
+
+# --- directories, filesystems, environment -------------------------------------
+
+def test_unrelated_files_in_output_dir_keep_their_mode(dirs):
+    (dirs["output"] / "sub").mkdir(parents=True)
+    ours = dirs["output"] / "bcc_emails1.txt"
+    ours.write_text("old@x.com")
+    foreign = [dirs["output"] / "tool.sh", dirs["output"] / "sub" / "tool.sh"]
+    for p in (ours, *foreign):
+        p.touch()
+        p.chmod(0o755)
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    run(dirs)
+    assert [p.stat().st_mode & 0o777 for p in foreign] == [0o755, 0o755]
+    (archived,) = dirs["output"].glob("archive_*/bcc_emails1.txt")
+    assert archived.stat().st_mode & 0o777 == 0o600
+
+
+def cli(dirs, *extra, **kw):
+    """Run processor.py as a subprocess with settle disabled."""
+    return subprocess.run(
+        [sys.executable, SCRIPT, "--input", str(dirs["input"]), "--output",
+         str(dirs["output"]), "--settle-seconds", "0", *extra],
+        capture_output=True, text=True, **kw,
+    )
+
+
+def test_processed_dir_equal_to_input_is_refused(dirs):
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    r = cli(dirs, "--processed-dir", str(dirs["input"] / "."))
+    assert r.returncode == 1 and "must differ" in r.stderr
+    assert (dirs["input"] / "a.csv").exists()
+
+
+@pytest.mark.parametrize("shared", ["output", "processed"])
+def test_shared_dirs_are_locked_too(dirs, shared):
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    dirs[shared].mkdir()
+    live = dirs[shared] / ".tmp_live"
+    live.mkdir()
+    fd = os.open(dirs[shared] / P.LOCK_NAME, os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        r = cli(dirs, "--processed-dir", str(dirs["processed"]))
+    finally:
+        os.close(fd)
+    assert r.returncode == P.EX_LOCKED
+    assert live.exists() and (dirs["input"] / "a.csv").exists()
+
+
+def test_all_dirs_may_be_the_same_when_deleting(dirs):
+    dirs["output"] = dirs["processed"] = dirs["input"]
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    assert run(dirs, delete=True) == 1
+
+
+def test_directory_fsync_unsupported_is_tolerated(dirs, monkeypatch, capsys):
+    real = os.fsync
+
+    def fsync(fd):
+        if P.stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Invalid argument")
+        real(fd)
+
+    monkeypatch.setattr(P.os, "fsync", fsync)
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    run(dirs)
+    assert "SUCCESS|1|1|0" in capsys.readouterr().out
+
+
+def test_very_long_source_name_is_moved(dirs):
+    (dirs["input"] / ("é" * 120 + ".csv")).write_text("Email\na@x.com\n")
+    run(dirs)
+    assert len(list(dirs["processed"].glob("*.csv"))) == 1
+
+
+def test_dead_stderr_does_not_stop_the_run(dirs, monkeypatch):
+    class Dead:
+        def write(self, _):
+            raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        flush = write
+
+    monkeypatch.setattr(sys, "stderr", Dead())
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    assert run(dirs) == 1
+    assert not (dirs["input"] / "a.csv").exists()
+
+
+def test_unusable_output_dir_is_a_clean_error(dirs):
+    dirs["output"].write_text("not a dir")
+    (dirs["input"] / "a.csv").write_text("Email\na@x.com\n")
+    r = cli(dirs)
+    assert r.returncode == 1 and "Traceback" not in r.stderr
+    assert (dirs["input"] / "a.csv").exists()
+
+
+def test_missing_pandas_is_a_clean_error(dirs, tmp_path):
+    (tmp_path / "pandas.py").write_text("raise ImportError('nope')\n")
+    r = cli(dirs, env={**os.environ, "PYTHONPATH": str(tmp_path)})
+    assert r.returncode == 1
+    assert "recreate the venv" in r.stderr and "Traceback" not in r.stderr

@@ -63,15 +63,15 @@ PYTHON_EXIT=0
 RAW_OUTPUT=$("$VENV_PYTHON" -I "$SCRIPT" "${PY_ARGS[@]}") || PYTHON_EXIT=$?
 
 if [[ $PYTHON_EXIT -eq 75 ]]; then
-    echo "Another pull_emails run is already in progress; nothing was done." >&2
+    echo "Another pull_emails run is in progress. Run this again when it has finished." >&2
     exit 1
 fi
 if [[ $PYTHON_EXIT -ne 0 ]]; then
-    # Sources are only moved/deleted after the BCC files are fully written, but
-    # an interrupted run (Ctrl-C, kill) may have moved some: each one that was
-    # is listed above as "Moved source:" / "Deleted source:".
+    # Sources are only moved/deleted after the BCC files are fully written. If
+    # the run stopped between the two, processor.py's journal lets the next run
+    # finish moving/deleting them instead of treating the rest as new input.
     echo "Python script failed with exit code $PYTHON_EXIT. Check the messages above;" >&2
-    echo "any source CSV not listed as moved/deleted is still in $INPUT_DIR." >&2
+    echo "any source CSV not listed as moved/deleted is still in $INPUT_DIR. It is safe to run this again." >&2
     exit 1
 fi
 
