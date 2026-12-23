@@ -8,6 +8,7 @@ Run: python3 -m pytest -q tests/
 import errno
 import fcntl
 import os
+import shutil
 import subprocess
 import sys
 
@@ -546,8 +547,29 @@ def test_unusable_output_dir_is_a_clean_error(dirs):
     assert (dirs["input"] / "a.csv").exists()
 
 
-def test_missing_pandas_is_a_clean_error(dirs, tmp_path):
-    (tmp_path / "pandas.py").write_text("raise ImportError('nope')\n")
-    r = cli(dirs, env={**os.environ, "PYTHONPATH": str(tmp_path)})
-    assert r.returncode == 1
-    assert "recreate the venv" in r.stderr and "Traceback" not in r.stderr
+# --- pull_emails.sh -------------------------------------------------------------
+
+WRAPPER = os.path.join(os.path.dirname(__file__), "..", "pull_emails.sh")
+
+
+def wrapper(home, **env):
+    return subprocess.run(
+        ["/bin/bash", WRAPPER], env={**os.environ, "HOME": str(home), **env},
+        capture_output=True, text=True,
+    )
+
+
+def test_wrapper_needs_only_the_system_python(tmp_path):
+    src = tmp_path / "emailpuller"
+    src.mkdir()
+    shutil.copy(SCRIPT, src / "processor.py")
+    (src / "a.csv").write_text("Name,Email\na,a@x.com\n")
+    r = wrapper(tmp_path)
+    assert r.returncode == 0, r.stderr
+    assert "Total Unique Emails Found: 1" in r.stdout
+    assert (tmp_path / "Desktop/emailpuller/bcc_emails1.txt").read_text() == "a@x.com"
+
+
+def test_wrapper_without_python_is_a_clean_error(tmp_path):
+    r = wrapper(tmp_path, PATH=str(tmp_path))
+    assert r.returncode == 1 and "python3 (3.10 or newer) not found" in r.stderr

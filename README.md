@@ -9,9 +9,7 @@ Prerequisites
 -------------
 
 *   **Ubuntu** (or any Linux/macOS system with Bash – small adjustments may be needed on macOS)
-*   **Python 3** (≥3.10)
-*   Python **venv** module (usually installed with `python3-venv`)
-*   **`pandas`** Python package (installed inside a virtual environment)
+*   **Python 3** (≥3.10), nothing else to install
 
 * * *
 
@@ -22,12 +20,9 @@ Setup
     The default paths expect:
     *   Shell script: anywhere (you'll run it from the terminal)
     *   Python script: `~/emailpuller/processor.py`
-    *   Python virtual environment: `~/emailpuller/venv/`
-2.  **Create the virtual environment and install `pandas`:**
+2.  **Create the folder:**
     
         mkdir -p ~/emailpuller
-        python3 -m venv ~/emailpuller/venv
-        ~/emailpuller/venv/bin/pip install pandas
     
 3.  **Place the scripts:**
     *   Save the shell script as `pull_emails.sh` (for example).
@@ -36,6 +31,8 @@ Setup
     
         chmod +x pull_emails.sh
     
+Upgrading from a version that used pandas? Replace **both** scripts; `~/emailpuller/venv` is no longer used and can be deleted.
+
 * * *
 
 Usage
@@ -127,7 +124,8 @@ Troubleshooting
 
 | Problem | Solution |
 |---|---|
-| "Python virtual environment not found" | Run the setup steps again, making sure the venv is at `~/emailpuller/venv` and `python3` is installed. |
+| "python3 (3.10 or newer) not found" | Install it: `sudo apt install python3`. |
+| "Python virtual environment not found" | You have an old `pull_emails.sh`. Replace it with the current one. |
 | "No CSV files found" | Confirm you saved the Facesheet CSV directly into `~/emailpuller/`, and that the filename ends with `.csv` or `.CSV`. |
 | The script runs but no email files appear | The CSV may not contain an email column, or the column name may not contain "email" and the first few rows lack a "@" – check your Valant export. |
 | "No valid email addresses found in any CSV" | Check the terminal output for specific file errors. One bad CSV won't stop others from processing, but if *all* files fail, nothing gets extracted. |
@@ -144,7 +142,7 @@ Troubleshooting
 | "N of the M addresses in the previous set are not in the new one" | Expected if the previous run used a different CSV (for example, one was skipped as still downloading and this run used only that one). The previous set is in the newest `archive_…` folder. Otherwise the export may be incomplete. |
 | "ends in an address with no newline after it" | The last address may be cut short. Re-download the CSV, or add a final newline if it is complete. |
 | "CSV(s) already in that set still can't be moved or deleted" | The BCC files are fine, but the CSVs can't be moved. Fix the cause shown above the message, or move them out of `~/emailpuller/` yourself. |
-| "cannot import pandas" | Usually a system Python upgrade. Delete `~/emailpuller/venv` and repeat Setup step 2. |
+| "cannot import pandas" | You have an old `processor.py`. Replace it with the current one, which doesn't need pandas. |
 
 * * *
 
@@ -153,7 +151,7 @@ Running `processor.py` directly
 
 `pull_emails.sh` is a thin wrapper. `processor.py --help` lists the options (`--input`, `--output`, `--processed-dir`, `--delete-original`, `--chunk-size`, `--settle-seconds`). It takes the same single-run lock as the wrapper, on the input, output and processed folders. `--processed-dir` can't be the input folder. Exit codes: `0` success, `1` failure or nothing to do, `75` another run is in progress.
 
-Tests (need `pytest` in the venv): `~/emailpuller/venv/bin/python3 -m pytest -q tests/`
+Tests (need `pytest`, e.g. `sudo apt install python3-pytest`): `python3 -m pytest -q tests/`
 
 * * *
 
