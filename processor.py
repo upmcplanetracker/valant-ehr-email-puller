@@ -38,16 +38,6 @@ import time
 from datetime import datetime, timezone
 from typing import Iterator, NamedTuple
 
-try:
-    import pandas as pd
-except ImportError as e:
-    # Typical after an OS upgrade: the venv still points at the system python3,
-    # which is now a newer version with an empty site-packages.
-    sys.exit(
-        f"ERROR: cannot import pandas ({e}). Nothing was changed. If the system "
-        f"Python was upgraded, recreate the venv (README, Setup step 2)."
-    )
-
 # Applied to lowercased tokens with fullmatch(). Requires a dotted domain with
 # an alphabetic TLD of 2+ chars, which rejects junk like "a@b.c" or "user@1.2"
 # while still accepting real single-character local parts ("j@gmail.com") and
@@ -73,9 +63,10 @@ DEFAULT_SETTLE_SECONDS = 2.0
 # utf-8-sig handles Valant's BOM; cp1252 covers Windows-saved files; latin-1
 # never fails to decode, so it is the last resort (emails are ASCII anyway).
 ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
-# Warn when the new set has fewer than this fraction of the previous set's
-# addresses: a CSV cut off exactly at a row boundary looks valid otherwise.
-SHRINK_WARN_RATIO = 0.9
+# Warn when more than this fraction of the previous set's addresses is gone from
+# the new one: a CSV cut off exactly at a row boundary looks valid otherwise, and
+# so does a set built only from the CSV that an earlier run had to skip.
+DROPPED_WARN_RATIO = 0.1
 
 PRIVATE_DIR = 0o700
 PRIVATE_FILE = 0o600
@@ -101,6 +92,15 @@ EX_LOCKED = 75  # EX_TEMPFAIL
 
 class SourceChanged(Exception):
     """A source CSV changed (or was replaced) between snapshot and use."""
+
+
+class Table(NamedTuple):
+    """A parsed CSV. Every cell is a str, and every column has n_rows cells."""
+
+    columns: dict[str, list[str]]  # unique header -> cells, in file order
+    n_rows: int
+    surplus: list[str]             # cells of rows longer than the header
+    unterminated: bool             # no newline after the last row
 
 
 class Source(NamedTuple):
@@ -193,7 +193,7 @@ def decode(data: bytes) -> str:
 
 
 def unique_headers(header: list[str]) -> list[str]:
-    """pandas-style column names: blanks -> 'Unnamed: i', dupes -> 'X.1'."""
+    """Unique column names: blanks -> 'Unnamed: i', duplicates -> 'X.1'."""
     names: list[str] = []
     seen: set[str] = set()
     for i, h in enumerate(header):
@@ -206,12 +206,11 @@ def unique_headers(header: list[str]) -> list[str]:
     return names
 
 
-def parse_csv(text: str) -> tuple[pd.DataFrame, list[str], bool]:
+def parse_csv(text: str) -> Table:
     """
-    Parse CSV text into (DataFrame of str cells, surplus_fields, unterminated).
+    Parse CSV text into a Table.
 
-    - Every cell is a str ("" for blanks or for fields missing from short rows);
-      there are never NaN/float cells.
+    - Every cell is a str ("" for blanks or for fields missing from short rows).
     - Rows with more fields than the header keep their row; the surplus
       trailing fields are returned separately so callers can check them.
     - strict=True makes a quoted field cut off by EOF (a truncated download)
@@ -221,9 +220,14 @@ def parse_csv(text: str) -> tuple[pd.DataFrame, list[str], bool]:
       ("bob@y.co" may be a clipped "bob@y.com"); otherwise unterminated
       is returned as True for the caller to warn about.
     - Fully blank lines are skipped.
+    - NUL characters are an error: they are what a lost disk block or a
+      preallocated, unfinished download leaves behind. Python >= 3.11 would
+      accept them and silently merge every row they replaced into one.
     """
     if not text.strip():
         raise ValueError("file is empty (download still in progress?)")
+    if "\0" in text:
+        raise ValueError("contains NUL characters (damaged or incomplete file); download it again")
     rows = [r for r in csv.reader(io.StringIO(text, newline=""), strict=True) if r]
     names = unique_headers(rows[0])
     width = len(names)
@@ -242,19 +246,20 @@ def parse_csv(text: str) -> tuple[pd.DataFrame, list[str], bool]:
         if len(r) > width:
             surplus.extend(r[width:])
         body.append((r + [""] * (width - len(r)))[:width])
-    return pd.DataFrame(body, columns=names, dtype=object), surplus, unterminated
+    columns = {name: [row[i] for row in body] for i, name in enumerate(names)}
+    return Table(columns, len(body), surplus, unterminated)
 
 
-def find_email_columns(df: pd.DataFrame) -> list:
+def find_email_columns(columns: dict[str, list[str]]) -> list[str]:
     """
     Columns whose header looks like "email"/"e-mail"; failing that, any column
     with an "@" in its first 10 non-blank values.
     """
-    cols = [c for c in df.columns if EMAIL_HEADER_RE.search(str(c))]
+    cols = [c for c in columns if EMAIL_HEADER_RE.search(c)]
     if cols:
         return cols
-    for c in df.columns:
-        sample = [v for v in df[c] if v.strip()][:10]
+    for c, cells in columns.items():
+        sample = [v for v in cells if v.strip()][:10]
         if any("@" in v for v in sample):
             cols.append(c)
     return cols
@@ -403,18 +408,20 @@ def archive_old_files(output_dir: str, incomplete: bool) -> None:
 
 
 def compare_with_previous(emails: list[str], previous: dict[str, bytes]) -> None:
-    """Report additions/removals against the previous set; warn if it shrank."""
+    """Report additions/removals against the previous set; warn if many are gone."""
     old = set()
     for body in previous.values():
         old.update(a for a in body.decode("utf-8", "replace").split("; ") if a.strip())
     if not old:
         return
     new = set(emails)
-    log(f"Compared with the previous set: {len(new - old)} added, {len(old - new)} no longer present.")
-    if len(new) < SHRINK_WARN_RATIO * len(old):
+    dropped = len(old - new)
+    log(f"Compared with the previous set: {len(new - old)} added, {dropped} no longer present.")
+    if dropped > DROPPED_WARN_RATIO * len(old):
         log(
-            f"WARNING: the new set has {len(new)} addresses, the previous one had "
-            f"{len(old)}. If that is unexpected, the export may be incomplete."
+            f"WARNING: {dropped} of the {len(old)} addresses in the previous set are not in the "
+            f"new one ({len(new)}). If that is unexpected, the export may be incomplete, or the "
+            f"previous set came from a different CSV; it is kept in the archive folder."
         )
 
 
@@ -777,7 +784,7 @@ def extract(
         name = os.path.basename(path)
         try:
             data = read_source(path, fp)
-            df, surplus, unterminated = parse_csv(decode(data))
+            table = parse_csv(decode(data))
         except SourceChanged as e:
             log(f"WARNING: {name}: {e} (still downloading?) — left in place; re-run when it's finished.")
             left.append(path)
@@ -787,20 +794,20 @@ def extract(
             left.append(path)
             continue
 
-        cols = find_email_columns(df)
+        cols = find_email_columns(table.columns)
         if not cols:
             log(f"WARNING: no email column in {name} — left in place.")
             left.append(path)
             continue
-        log(f"{name}: {len(df)} rows, using column(s): {', '.join(map(str, cols))}")
-        if unterminated:
+        log(f"{name}: {table.n_rows} rows, using column(s): {', '.join(cols)}")
+        if table.unterminated:
             log(f"WARNING: {name}: no newline after the last row; the file may be missing rows.")
 
         found: set[str] = set()
         rejected: list[str] = []
         suspect: set[str] = set()
         without = 0
-        for row in zip(*(df[c] for c in cols)):
+        for row in zip(*(table.columns[c] for c in cols)):
             row_has_address = False
             for cell in row:
                 ok, bad = parse_cell(cell)
@@ -825,13 +832,13 @@ def extract(
 
         # Addresses outside the chosen columns are not used, but say so:
         # they usually mean a misaligned row or an unexpected header.
-        for c in df.columns:
+        for c, cells in table.columns.items():
             if c in cols:
                 continue
-            extra = valid_in(df[c]) - found
+            extra = valid_in(cells) - found
             if extra:
                 log(f"WARNING: {name}: column '{c}' holds {len(extra)} address(es) not in the email column(s); not used.")
-        extra = valid_in(surplus) - found
+        extra = valid_in(table.surplus) - found
         if extra:
             log(f"WARNING: {name}: {len(extra)} address(es) in fields beyond the header (misaligned rows?); not used.")
 

@@ -36,13 +36,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 INPUT_DIR="$HOME/emailpuller"
-VENV_PYTHON="$INPUT_DIR/venv/bin/python3"
 SCRIPT="$INPUT_DIR/processor.py"
 OUTPUT_DIR="$HOME/Desktop/emailpuller"
 PROCESSED_DIR="$INPUT_DIR/processed"
 
-if [[ ! -x "$VENV_PYTHON" ]]; then
-    echo "ERROR: Python virtual environment not found at $VENV_PYTHON" >&2
+if ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+    echo "ERROR: python3 (3.10 or newer) not found in PATH" >&2
     exit 1
 fi
 if [[ ! -f "$SCRIPT" ]]; then
@@ -60,7 +59,7 @@ $DELETE_ORIGINAL && PY_ARGS+=(--delete-original)
 # processor.py takes the single-run lock itself (so direct runs are covered
 # too) and exits 75 if another run holds it.
 PYTHON_EXIT=0
-RAW_OUTPUT=$("$VENV_PYTHON" -I "$SCRIPT" "${PY_ARGS[@]}") || PYTHON_EXIT=$?
+RAW_OUTPUT=$(python3 -I "$SCRIPT" "${PY_ARGS[@]}") || PYTHON_EXIT=$?
 
 if [[ $PYTHON_EXIT -eq 75 ]]; then
     echo "Another pull_emails run is in progress. Run this again when it has finished." >&2
