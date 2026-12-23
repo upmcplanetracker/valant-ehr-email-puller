@@ -16,22 +16,36 @@ Prerequisites
 Setup
 -----
 
-1.  **Clone or copy the scripts** into your home directory (or anywhere you like).  
-    The default paths expect:
-    *   Shell script: anywhere (you'll run it from the terminal)
-    *   Python script: `~/emailpuller/processor.py`
-2.  **Create the folder:**
-    
-        mkdir -p ~/emailpuller
-    
-3.  **Place the scripts:**
-    *   Save the shell script as `pull_emails.sh` (for example).
-    *   Save the Python script as `~/emailpuller/processor.py`.
-4.  **Make the shell script executable:**
-    
-        chmod +x pull_emails.sh
-    
-Upgrading from a version that used pandas? Replace **both** scripts; `~/emailpuller/venv` is no longer used and can be deleted.
+Clone straight into `~/emailpuller` (the scripts expect that path):
+
+```bash
+sudo apt update && sudo apt install -y git python3
+git clone https://github.com/upmcplanetracker/valant-ehr-email-puller.git ~/emailpuller
+cd ~/emailpuller
+git config core.fileMode false   # so chmod doesn't block later updates
+chmod +x pull_emails.sh
+./pull_emails.sh --help          # should print the usage line
+```
+
+**Update later:**
+
+```bash
+cd ~/emailpuller && git pull --ff-only && chmod +x pull_emails.sh
+```
+
+**Already have a `~/emailpuller` folder without git?** This replaces the scripts with the current ones and leaves your CSVs and `processed/` alone:
+
+```bash
+cd ~/emailpuller
+git init -b main
+git config core.fileMode false
+git remote add origin https://github.com/upmcplanetracker/valant-ehr-email-puller.git
+git fetch origin
+git checkout -f -B main --track origin/main
+chmod +x pull_emails.sh
+```
+
+Upgrading from a version that used pandas? `~/emailpuller/venv` is no longer used and can be deleted.
 
 * * *
 
@@ -52,7 +66,7 @@ Usage
 
 Open a terminal and run the shell script:
 
-    ./pull_emails.sh
+    cd ~/emailpuller && ./pull_emails.sh
 
 This will:
 
