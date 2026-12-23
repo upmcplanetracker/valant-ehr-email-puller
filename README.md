@@ -67,7 +67,7 @@ This will:
 *   Create numbered BCC files (`bcc_emails1.txt`, `bcc_emails2.txt`, …) in `~/Desktop/emailpuller/`, flushed to disk before any source CSV is touched
 *   **Move** the CSV(s) it actually used into `~/emailpuller/processed/` for your records
 
-Any CSV that couldn't be read (including a file cut off mid-field or mid-row, or ending in an address with no newline after it), was empty, was still being written or was replaced during the run, is a symlink, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
+Any CSV that couldn't be read (including a file with NUL characters, cut off mid-field or mid-row, or ending in an address with no newline after it), was empty, was still being written or was replaced during the run, is a symlink, has no email column, or yielded no valid addresses is **left in place** and flagged with a warning, so nothing disappears without you noticing.
 
 Only one run can happen at a time; a second one exits immediately without touching anything.
 
@@ -100,7 +100,7 @@ This way you always have a history of every extraction you've made, and you can 
 *   If a run produces exactly the same files as the ones already there (for example, a re-run after an interruption), nothing is archived or rewritten.
 *   If a run was killed while swapping in new files, `DO_NOT_SEND_incomplete.txt` stays next to them. The next run archives the partial set into a folder ending in `_INCOMPLETE`. **Don't mail from either.**
 *   If a run was killed after its BCC files were complete but before every CSV was moved/deleted, the next run finishes that first. Those CSVs are not treated as new input.
-*   Each run reports how many addresses were added and dropped since the previous set, and warns if the set shrank by more than 10%.
+*   Each run reports how many addresses were added and dropped since the previous set, and warns if more than 10% of the previous addresses are gone.
 *   Leftover temporary files from a killed run (`.tmp_*`, `.partial_*`) are cleaned up automatically on the next run.
 
 🧹 **Tip:** Over time the archive folders will pile up. Delete old ones manually when you no longer need them.
@@ -140,6 +140,8 @@ Troubleshooting
 | A CSV stays in `~/emailpuller/` after a run | It was skipped on purpose. The warnings printed during the run say why (unreadable, no email column, or no valid addresses). |
 | Encoding errors | The script tries UTF-8 (with BOM), then Windows-1252, then Latin-1, and tolerates rows with missing or extra fields. If you still see issues, try re-exporting the Facesheet from Valant. |
 | Python script failed partway (Ctrl-C, killed) | Source CSVs are only moved/deleted after the BCC files are fully written. Just run again: it picks up where the last run stopped. |
+| "contains NUL characters" | The file is damaged or incomplete, so rows are missing from it. Download it again from Valant. |
+| "N of the M addresses in the previous set are not in the new one" | Expected if the previous run used a different CSV (for example, one was skipped as still downloading and this run used only that one). The previous set is in the newest `archive_…` folder. Otherwise the export may be incomplete. |
 | "ends in an address with no newline after it" | The last address may be cut short. Re-download the CSV, or add a final newline if it is complete. |
 | "CSV(s) already in that set still can't be moved or deleted" | The BCC files are fine, but the CSVs can't be moved. Fix the cause shown above the message, or move them out of `~/emailpuller/` yourself. |
 | "cannot import pandas" | Usually a system Python upgrade. Delete `~/emailpuller/venv` and repeat Setup step 2. |

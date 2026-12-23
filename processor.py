@@ -73,9 +73,10 @@ DEFAULT_SETTLE_SECONDS = 2.0
 # utf-8-sig handles Valant's BOM; cp1252 covers Windows-saved files; latin-1
 # never fails to decode, so it is the last resort (emails are ASCII anyway).
 ENCODINGS = ("utf-8-sig", "cp1252", "latin-1")
-# Warn when the new set has fewer than this fraction of the previous set's
-# addresses: a CSV cut off exactly at a row boundary looks valid otherwise.
-SHRINK_WARN_RATIO = 0.9
+# Warn when more than this fraction of the previous set's addresses is gone from
+# the new one: a CSV cut off exactly at a row boundary looks valid otherwise, and
+# so does a set built only from the CSV that an earlier run had to skip.
+DROPPED_WARN_RATIO = 0.1
 
 PRIVATE_DIR = 0o700
 PRIVATE_FILE = 0o600
@@ -221,9 +222,14 @@ def parse_csv(text: str) -> tuple[pd.DataFrame, list[str], bool]:
       ("bob@y.co" may be a clipped "bob@y.com"); otherwise unterminated
       is returned as True for the caller to warn about.
     - Fully blank lines are skipped.
+    - NUL characters are an error: they are what a lost disk block or a
+      preallocated, unfinished download leaves behind. Python >= 3.11 would
+      accept them and silently merge every row they replaced into one.
     """
     if not text.strip():
         raise ValueError("file is empty (download still in progress?)")
+    if "\0" in text:
+        raise ValueError("contains NUL characters (damaged or incomplete file); download it again")
     rows = [r for r in csv.reader(io.StringIO(text, newline=""), strict=True) if r]
     names = unique_headers(rows[0])
     width = len(names)
@@ -403,18 +409,20 @@ def archive_old_files(output_dir: str, incomplete: bool) -> None:
 
 
 def compare_with_previous(emails: list[str], previous: dict[str, bytes]) -> None:
-    """Report additions/removals against the previous set; warn if it shrank."""
+    """Report additions/removals against the previous set; warn if many are gone."""
     old = set()
     for body in previous.values():
         old.update(a for a in body.decode("utf-8", "replace").split("; ") if a.strip())
     if not old:
         return
     new = set(emails)
-    log(f"Compared with the previous set: {len(new - old)} added, {len(old - new)} no longer present.")
-    if len(new) < SHRINK_WARN_RATIO * len(old):
+    dropped = len(old - new)
+    log(f"Compared with the previous set: {len(new - old)} added, {dropped} no longer present.")
+    if dropped > DROPPED_WARN_RATIO * len(old):
         log(
-            f"WARNING: the new set has {len(new)} addresses, the previous one had "
-            f"{len(old)}. If that is unexpected, the export may be incomplete."
+            f"WARNING: {dropped} of the {len(old)} addresses in the previous set are not in the "
+            f"new one ({len(new)}). If that is unexpected, the export may be incomplete, or the "
+            f"previous set came from a different CSV; it is kept in the archive folder."
         )
 
 

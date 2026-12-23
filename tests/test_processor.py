@@ -428,6 +428,28 @@ def test_shrunken_set_warns(dirs, capsys):
         assert ("the export may be incomplete" in capsys.readouterr().err) is warns
 
 
+def test_same_size_set_of_other_addresses_warns(dirs, capsys):
+    """Run 1 skipped b.csv; run 2 finds only b.csv, so nobody from a.csv is in the new set."""
+    for name in "ab":
+        (dirs["input"] / f"{name}.csv").write_text(
+            "Email\n" + "".join(f"{name}{i}@x.com\n" for i in range(20))
+        )
+        run(dirs)
+    assert "20 of the 20 addresses in the previous set are not in the new one" in capsys.readouterr().err
+
+
+def test_file_with_a_lost_block_is_refused(dirs, capsys):
+    """NULs in place of rows must not pass as one odd row (the default on Python >= 3.11)."""
+    data = bytearray(b"Name,Email\n" + b"".join(b"n%d,u%d@x.com\n" % (i, i) for i in range(300)))
+    data[1000:3000] = bytes(2000)
+    src = dirs["input"] / "a.csv"
+    src.write_bytes(data)
+    with pytest.raises(SystemExit):
+        run(dirs, delete=True)
+    assert src.exists() and bcc(dirs) == {}
+    assert "NUL" in capsys.readouterr().err
+
+
 # --- directories, filesystems, environment -------------------------------------
 
 def test_unrelated_files_in_output_dir_keep_their_mode(dirs):

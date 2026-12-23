@@ -1,0 +1,12 @@
+# Patient data must never be committed
+*.csv
+*.CSV
+bcc_emails*.txt
+archive_*/
+processed/
+.pull_emails.*
+
+venv/
+.venv/
+__pycache__/
+.pytest_cache/
